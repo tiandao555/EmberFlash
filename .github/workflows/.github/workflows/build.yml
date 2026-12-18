@@ -1,0 +1,654 @@
+name: Ember Flash APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: 配置 Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: 配置 Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: 创建 Android 工程
+        run: |
+          set -e
+
+          mkdir -p app/src/main/java/app/ember/flash
+          mkdir -p app/src/main/assets/engine
+          mkdir -p app/src/main/res/drawable
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+
+          rootProject.name = 'EmberFlash'
+          include ':app'
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.7.3'
+              id 'org.jetbrains.kotlin.android' version '2.1.10'
+          }
+
+          android {
+              namespace 'app.ember.flash'
+              compileSdk 35
+
+              defaultConfig {
+                  applicationId 'app.ember.flash'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0.0'
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = '17'
+              }
+
+              androidResources {
+                  noCompress += ['wasm']
+              }
+          }
+
+          dependencies {
+              implementation 'org.tukaani:xz:1.10'
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:label="余烬 Flash"
+                  android:icon="@drawable/ember"
+                  android:allowBackup="false"
+                  android:hardwareAccelerated="true"
+                  android:usesCleartextTraffic="false"
+                  android:enableOnBackInvokedCallback="false"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard">
+
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/res/drawable/ember.xml <<'EOF'
+          <vector
+              xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+
+              <path
+                  android:fillColor="#10141C"
+                  android:pathData="M0,0H108V108H0Z"/>
+
+              <path
+                  android:fillColor="#FF831A"
+                  android:pathData="M62,12 L26,61 L49,61 L42,96 L83,43 L59,43 Z"/>
+
+              <path
+                  android:fillColor="#FFB451"
+                  android:pathData="M62,12 L26,61 L49,61 L57,43 Z"/>
+          </vector>
+          EOF
+
+      - name: 下载最新 Ruffle Nightly
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          gh api \
+            'repos/ruffle-rs/ruffle/releases?per_page=40' \
+            > releases.json
+
+          jq -er '
+            [
+              .[]
+              | select(.draft == false)
+              | select(.tag_name | startswith("nightly-"))
+              | . as $release
+              | .assets[]
+              | select(.name | endswith("web-selfhosted.zip"))
+              | [
+                  $release.tag_name,
+                  .browser_download_url,
+                  (.digest // "-")
+                ]
+            ]
+            | sort_by(.[0])
+            | last
+            | @tsv
+          ' releases.json > nightly.tsv
+
+          read -r TAG URL DIGEST < nightly.tsv
+
+          test -n "$URL"
+
+          echo "Ruffle version: $TAG"
+
+          curl --proto '=https' \
+            --proto-redir '=https' \
+            -fL --retry 3 \
+            "$URL" -o ruffle.zip
+
+          if [[ "$DIGEST" == sha256:* ]]; then
+            echo "${DIGEST#sha256:}  ruffle.zip" | sha256sum -c -
+          fi
+
+          unzip -q ruffle.zip -d ruffle-package
+
+          JS="$(find ruffle-package -name ruffle.js -type f -print -quit)"
+
+          test -s "$JS"
+
+          cp -a "$(dirname "$JS")"/. app/src/main/assets/engine/
+
+          printf '%s' "$TAG" > app/src/main/assets/nightly.txt
+
+      - name: 创建 Ruffle 播放器
+        run: |
+          cat > app/src/main/assets/index.html <<'HTML'
+          <!DOCTYPE html>
+          <html>
+          <head>
+          <meta charset="UTF-8">
+
+          <meta name="viewport"
+                content="width=device-width,initial-scale=1,
+                maximum-scale=1,user-scalable=no">
+
+          <style>
+          * {
+              box-sizing: border-box;
+              -webkit-tap-highlight-color: transparent;
+          }
+
+          html, body, #screen {
+              margin: 0;
+              width: 100%;
+              height: 100%;
+              overflow: hidden;
+              background: #050608;
+              touch-action: none;
+          }
+
+          ruffle-player {
+              display: block;
+              width: 100%;
+              height: 100%;
+              outline: none;
+          }
+
+          #loading {
+              position: fixed;
+              inset: 0;
+              display: flex;
+              align-items: center;
+              justify-content: center;
+              flex-direction: column;
+              gap: 18px;
+              color: #ff8b25;
+              font-family: sans-serif;
+              font-size: 15px;
+              background: #0b0e14;
+              pointer-events: none;
+              padding: 24px;
+              text-align: center;
+          }
+
+          .spinner {
+              width: 42px;
+              height: 42px;
+              border: 3px solid #2b3039;
+              border-top-color: #ff831a;
+              border-radius: 50%;
+              animation: spin .8s linear infinite;
+          }
+
+          @keyframes spin {
+              to { transform: rotate(360deg); }
+          }
+          </style>
+
+          <script>
+          const fit =
+              new URLSearchParams(location.search).get("fit") !== "0";
+
+          window.RufflePlayer = {
+              config: {
+                  autoplay: "on",
+                  letterbox: "on",
+                  scale: "showAll",
+                  forceScale: fit,
+                  forceAlign: fit,
+                  salign: "",
+                  allowScriptAccess: false,
+                  openUrlMode: "deny",
+                  allowNetworking: "none",
+                  showSwfDownload: false,
+                  splashScreen: false,
+                  warnOnUnsupportedContent: true,
+                  publicPath: new URL(
+                      "/engine/", location.href
+                  ).href
+              }
+          };
+          </script>
+
+          <script src="/engine/ruffle.js"></script>
+          </head>
+
+          <body>
+              <div id="screen"></div>
+
+              <div id="loading">
+                  <div class="spinner"></div>
+                  正在启动 Flash 游戏
+              </div>
+
+              <script>
+              async function launch() {
+                  const loading = document.getElementById("loading");
+
+                  try {
+                      const ruffle = window.RufflePlayer.newest();
+                      const player = ruffle.createPlayer();
+
+                      player.tabIndex = 0;
+
+                      document.getElementById("screen")
+                          .appendChild(player);
+
+                      const api =
+                          typeof player.ruffle === "function"
+                          ? player.ruffle()
+                          : player;
+
+                      await api.load({
+                          url: "/game.swf",
+                          allowScriptAccess: false
+                      });
+
+                      loading.remove();
+                      player.focus();
+
+                  } catch (error) {
+                      loading.textContent =
+                          "游戏启动失败，请检查 SWF 文件或更新系统 WebView。";
+                      console.error(error);
+                  }
+              }
+
+              launch();
+              </script>
+          </body>
+          </html>
+          HTML
+
+      - name: 创建原生游戏启动器
+        run: |
+          cat > app/src/main/java/app/ember/flash/MainActivity.kt <<'KOTLIN'
+          package app.ember.flash
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Intent
+          import android.content.pm.ActivityInfo
+          import android.content.res.Configuration
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.graphics.drawable.StateListDrawable
+          import android.net.Uri
+          import android.os.Bundle
+          import android.os.SystemClock
+          import android.provider.OpenableColumns
+          import android.text.SpannableString
+          import android.text.Spanned
+          import android.text.TextUtils
+          import android.text.style.RelativeSizeSpan
+          import android.view.*
+          import android.webkit.*
+          import android.widget.*
+          import java.io.*
+          import java.security.MessageDigest
+          import java.util.zip.InflaterInputStream
+          import org.tukaani.xz.LZMAInputStream
+          import kotlin.math.roundToInt
+
+          @Suppress("DEPRECATION")
+          class MainActivity : Activity() {
+
+              private val db by lazy {
+                  getSharedPreferences("profiles", MODE_PRIVATE)
+              }
+
+              private val engine by lazy {
+                  assets.open("nightly.txt")
+                      .bufferedReader().use { it.readText().trim() }
+              }
+
+              private var web: WebView? = null
+              private var pad: FrameLayout? = null
+
+              private var importing = false
+              private var wasd = false
+              private var showKeys = true
+
+              private val held = mutableMapOf<Int, Long>()
+
+              private fun dp(n: Int): Int =
+                  (n * resources.displayMetrics.density).roundToInt()
+
+              private fun color(s: String) = Color.parseColor(s)
+
+              override fun onCreate(state: Bundle?) {
+                  super.onCreate(state)
+
+                  window.statusBarColor = color("#0B0E14")
+                  window.navigationBarColor = color("#0B0E14")
+
+                  library()
+              }
+
+              private fun toast(message: String) {
+                  Toast.makeText(
+                      this, message, Toast.LENGTH_SHORT
+                  ).show()
+              }
+
+              private fun gradient(
+                  a: String,
+                  b: String = a,
+                  radius: Int = 18,
+                  border: String = "#00000000"
+              ) = GradientDrawable(
+                  GradientDrawable.Orientation.TL_BR,
+                  intArrayOf(color(a), color(b))
+              ).apply {
+                  cornerRadius = dp(radius).toFloat()
+                  setStroke(dp(1), color(border))
+              }
+
+              private fun surface(
+                  radius: Int = 18,
+                  mode: Int = 0
+              ) = StateListDrawable().apply {
+
+                  addState(
+                      intArrayOf(android.R.attr.state_pressed),
+                      gradient(
+                          "#FFFFAA43",
+                          "#FFFF6713",
+                          radius,
+                          "#FFFFC98C"
+                      )
+                  )
+
+                  val normal = when (mode) {
+                      1 -> gradient(
+                          "#FF9B35",
+                          "#FF6813",
+                          radius
+                      )
+
+                      2 -> gradient(
+                          "#70090B0E",
+                          "#70090B0E",
+                          radius,
+                          "#48FFFFFF"
+                      )
+
+                      else -> gradient(
+                          "#1E2430",
+                          "#151A23",
+                          radius,
+                          "#1FFFFFFF"
+                      )
+                  }
+
+                  addState(intArrayOf(), normal)
+                  setExitFadeDuration(85)
+              }
+
+              private fun label(
+                  value: String,
+                  size: Int,
+                  tint: String = "#F5F7FB",
+                  bold: Boolean = false
+              ) = TextView(this).apply {
+                  text = value
+                  textSize = size.toFloat()
+                  setTextColor(color(tint))
+                  gravity = Gravity.CENTER_VERTICAL
+                  includeFontPadding = false
+
+                  if (bold) {
+                      typeface = Typeface.DEFAULT_BOLD
+                  }
+              }
+
+              private fun column() = LinearLayout(this).apply {
+                  orientation = LinearLayout.VERTICAL
+              }
+
+              private fun add(
+                  parent: LinearLayout,
+                  child: View,
+                  top: Int = 0,
+                  height: Int = -2
+              ) {
+                  parent.addView(
+                      child,
+                      LinearLayout.LayoutParams(
+                          -1,
+                          if (height > 0) dp(height) else height
+                      ).apply {
+                          topMargin = dp(top)
+                      }
+                  )
+              }
+
+              // 游戏库首页
+              private fun library() {
+                  window.decorView.systemUiVisibility =
+                      View.SYSTEM_UI_FLAG_VISIBLE
+
+                  requestedOrientation =
+                      ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+
+                  val scroll = ScrollView(this).apply {
+                      isFillViewport = true
+                      background = gradient(
+                          "#151A25", "#090B10", 0
+                      )
+                  }
+
+                  val root = column().apply {
+                      setPadding(
+                          dp(22), dp(32), dp(22), dp(42)
+                      )
+                  }
+
+                  scroll.addView(root)
+
+                  val files = filesDir.listFiles()
+                      ?.filter { it.extension == "swf" }
+                      ?.sortedByDescending { it.lastModified() }
+                      .orEmpty()
+
+                  add(
+                      root,
+                      label(
+                          "ϟ  EMBER   /   FLASH",
+                          18, "#FF902D", true
+                      )
+                  )
+
+                  add(
+                      root,
+                      label("我的游戏", 32, "#FFFFFF", true),
+                      24
+                  )
+
+                  add(
+                      root,
+                      label(
+                          "Ruffle  ·  $engine",
+                          12, "#9099AC"
+                      ),
+                      10
+                  )
+
+                  val importButton = label(
+                      "＋   导入 SWF 游戏",
+                      17, "#FFFFFF", true
+                  ).apply {
+                      gravity = Gravity.CENTER
+                      background = surface(18, 1)
+
+                      setOnClickListener {
+                          if (!importing) {
+                              val intent = Intent(
+                                  Intent.ACTION_OPEN_DOCUMENT
+                              ).apply {
+                                  addCategory(Intent.CATEGORY_OPENABLE)
+                                  type = "*/*"
+                              }
+
+                              startActivityForResult(intent, 100)
+                          }
+                      }
+                  }
+
+                  add(root, importButton, 26, 58)
+
+                  add(
+                      root,
+                      label(
+                          "本地游戏   /   ${files.size}",
+                          15, "#B8C0D0", true
+                      ),
+                      30
+                  )
+
+                  if (files.isEmpty()) {
+                      val empty = label(
+                          "还没有游戏\n\n点击上方按钮导入 SWF 文件",
+                          15, "#8993A7"
+                      ).apply {
+                          gravity = Gravity.CENTER
+                          background = gradient(
+                              "#161B24",
+                              "#11151D",
+                              22,
+                              "#18FFFFFF"
+                          )
+                      }
+
+                      add(root, empty, 16, 184)
+                  }
+
+                  files.forEach { file ->
+
+                      val id = file.nameWithoutExtension
+
+                      val name = db.getString(
+                          "$id.name", "未命名游戏"
+                      ) ?: "SWF"
+
+                      val w = db.getInt("$id.w", 0)
+                      val h = db.getInt("$id.h", 0)
+                      val fit = db.getBoolean("$id.fit", true)
+
+                      val resolution =
+                          if (w > 0 && h > 0) "${w} × ${h}"
+                          else "自动识别"
+
+                      val mode =
+                          if (fit) "自动适配" else "游戏原始缩放"
+
+                      val card = LinearLayout(this).apply {
+                          orientation = LinearLayout.HORIZONTAL
+                          gravity = Gravity.CENTER_VERTICAL
+                          background = surface(20)
+                          setPadding(
+                              dp(14), dp(15), dp(14), dp(15)
+                          )
+                      }
+
+                      val icon = label(
+                          "▶", 22, "#FF922F", true
+                      ).apply {
+                          gravity = Gravity.CENTER
+                          background = gradient(
+                              "#38291F", "#28201D", 15
+                          )
+                      }
+
+                      card.addView(
+                          icon,
+                          LinearLayout.LayoutParams(
+                              dp(54), dp(54)
+                          )
+                      )
+
+                      val info = column()
+
+                      info.setPadding(dp(15), 0, 0, 0)
+
+                      val title = label(
+                          name, 17, "#F7F8FA", true
+                      ).apply {
+                          maxLines = 1
+                          el
